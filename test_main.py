@@ -876,6 +876,109 @@ def test_stop_workblock_suggests_existing_project() -> None:
         assert ts.today.last_work_block.project_id == 1
 
 
+@pytest.mark.parametrize("split", ["1=60% 2=40%", "1=1:30 2=1:00"])
+def test_stop_splits_net_time_between_projects(split, capsys) -> None:
+    handle_command("create_project design")
+    handle_command("create_project review")
+
+    with freeze_time("2020-11-24"):
+        with patch("builtins.input", side_effect=["1", split]):
+            handle_command("start 08:00")
+            handle_command("lunch 30")
+            handle_command("stop 11:00 planning")
+
+        day = load_timesheet().today
+        (block,) = day.work_blocks
+        assert (block.start, block.stop) == (time(8), time(11))
+        assert block.comment == "planning"
+        assert block.project_id is None
+        assert block.project_minutes == {1: 90, 2: 60}
+        assert day.worked_time == 150
+        assert day.flex_minutes == 150 - 8 * 60
+
+        capsys.readouterr()
+        handle_command("view")
+        output = capsys.readouterr().out
+        assert "Project: design (1h 30min)" in output
+        assert "Project: review (1h 0min)" in output
+
+        handle_command("project_summary month")
+        weeks, month = capsys.readouterr().out.split("Month total:")
+        assert "design" in weeks and "1h 30min" in weeks
+        assert "review" in weeks and "1h 0min" in weeks
+        assert "no project" not in weeks
+        assert month.splitlines() == ["", "  design: 1h 30min", "  review: 1h 0min"]
+
+
+def test_stop_distributes_remaining_minutes_by_largest_remainder() -> None:
+    for name in ("a", "b", "c"):
+        handle_command(f"create_project {name}")
+
+    with patch("builtins.input", side_effect=["0", "1=20% 2=40% 3=40%"]):
+        handle_command("start 08:00")
+        handle_command("stop 09:02")
+
+    block = load_timesheet().today.last_work_block
+    assert block.project_minutes == {1: 12, 2: 25, 3: 25}
+
+
+@pytest.mark.parametrize(
+    "split",
+    [
+        "1=60% 2=30%",
+        "1=0:30 2=1:00",
+        "1=50% 2=1:00",
+        "1=0:60 2=1:00",
+        "1=50% 1=50%",
+        "1=0% 2=100%",
+        "1=100%",
+        "1=50% 3=50%",
+        "1=50% 99=50%",
+    ],
+)
+def test_stop_retries_invalid_split_without_changing_default(split, capsys) -> None:
+    for name in ("a", "b", "c"):
+        handle_command(f"create_project {name}")
+    handle_command("delete_project 3")
+
+    with patch("builtins.input", side_effect=["1", split, ""]):
+        handle_command("start 08:00")
+        handle_command("stop 10:00")
+
+    assert "Invalid split" in capsys.readouterr().out
+    block = load_timesheet().today.last_work_block
+    assert block.project_id == 1
+    assert block.project_minutes == {1: 120}
+    assert "project_split" not in block.model_dump()
+
+
+def test_split_preserves_input_order_and_adjusts_for_late_lunch() -> None:
+    handle_command("create_project a")
+    handle_command("create_project b")
+    with patch("builtins.input", side_effect=["0", "2=1:00 1=1:00"]):
+        handle_command("start 08:00")
+        handle_command("comment planning")
+        handle_command("stop 10:00")
+
+    handle_command("lunch 15")
+    block = load_timesheet().today.last_work_block
+    assert block.comment == "planning"
+    assert block.project_minutes == {2: 53, 1: 52}
+    assert block.worked_time == 105
+
+
+@pytest.mark.parametrize("end", ["08:00", "07:59"])
+def test_stop_rejects_split_without_positive_worked_time(end, capsys) -> None:
+    handle_command("create_project a")
+    handle_command("create_project b")
+    with patch("builtins.input", side_effect=["1", "1=60% 2=40%", ""]):
+        handle_command("start 08:00")
+        handle_command(f"stop {end}")
+
+    assert "Invalid split" in capsys.readouterr().out
+    assert not load_timesheet().today.last_work_block.project_split
+
+
 def test_switch_command_uses_current_time_when_no_time_given() -> None:
     main.cfg.datafile = "2020-09-timesheet.json"
     with freeze_time("2020-09-23 09:00"):
