@@ -1,4 +1,5 @@
 import contextlib
+import re
 import subprocess
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
@@ -7,7 +8,7 @@ from pathlib import Path
 from typing import DefaultDict, Dict, List, Optional, Tuple
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field, RootModel
+from pydantic import BaseModel, Field, PositiveInt, RootModel
 from rich.console import Console
 from rich.table import Table
 
@@ -64,6 +65,9 @@ class WorkBlock(BaseModel):
     stop: Optional[time] = None
     comment: Optional[str] = None
     project_id: Optional[int] = None
+    project_split: Dict[int, PositiveInt] = Field(
+        default_factory=dict, exclude_if=lambda split: not split
+    )
     lunch: int = 0
 
     @property
@@ -71,6 +75,24 @@ class WorkBlock(BaseModel):
         if not self.started() or not self.stopped():
             return 0
         return time_diff(self.stop, self.start) - self.lunch
+
+    @property
+    def project_minutes(self) -> Dict[int, int]:
+        minutes = self.worked_time
+        if not self.project_split:
+            return {self.project_id or 0: minutes}
+
+        # Treat percentages and durations as weights so lunch is deducted once.
+        total = sum(self.project_split.values())
+        scaled = {pid: minutes * weight for pid, weight in self.project_split.items()}
+        allocation = {pid: value // total for pid, value in scaled.items()}
+
+        # Give leftover minutes to the largest remainders, breaking ties by input order.
+        remaining = minutes - sum(allocation.values())
+        by_remainder = sorted(scaled, key=lambda pid: scaled[pid] % total, reverse=True)
+        for pid in by_remainder[:remaining]:
+            allocation[pid] += 1
+        return allocation
 
     def started(self) -> bool:
         return self.start is not None
@@ -383,20 +405,20 @@ def start(start_time: datetime) -> None:
 
 def stop(stop_time: datetime, comment: Optional[str] = None) -> None:
     ts = load_timesheet()
-    if not ts.today.last_work_block.started():
+    block = ts.today.last_work_block
+    if not block.started():
         print("Could not stop workblock, is your last workblock started?")
         return
-    if ts.today.last_work_block.stopped():
+    if block.stopped():
         return
     print(f"Stopping at {stop_time}")
 
-    projects = load_projects()
-    current_project_id = ts.today.last_work_block.project_id
-    project_id = prompt_for_project(current_project_id) if len(projects) else None
-
-    ts.today.last_work_block.stop = stop_time.time()
-    ts.today.last_work_block.comment = comment
-    ts.today.last_work_block.project_id = project_id
+    block.stop = stop_time.time()
+    if comment is not None:
+        block.comment = comment
+    block.project_id, block.project_split = _prompt_for_allocation(
+        block.project_id, block.worked_time
+    )
     ts.today.recalc_flex()
 
     flex_hours = abs(ts.today.flex_minutes) // 60
@@ -652,8 +674,8 @@ def project_summary(view_span: ViewSpans = ViewSpans.WEEK) -> None:
         project_month_totals: Dict[int, int] = defaultdict(int)
         for day in ts.get_days(start_date.isoformat(), end_date.isoformat()):
             for block in day.work_blocks:
-                project_id = block.project_id or 0
-                project_month_totals[project_id] += block.worked_time
+                for project_id, minutes in block.project_minutes.items():
+                    project_month_totals[project_id] += minutes
 
         # Sort projects and print totals
         for project in sorted(
@@ -683,10 +705,8 @@ def _print_project_summary_week(
     )
     for day in ts.get_days(start_date.isoformat(), days_to_print[-1].isoformat()):
         for block in day.work_blocks:
-            if block.project_id:
-                project_times[block.project_id][day.this_date] += block.worked_time
-            else:
-                project_times[0][day.this_date] += block.worked_time
+            for project_id, minutes in block.project_minutes.items():
+                project_times[project_id][day.this_date] += minutes
 
     # Add rows with proper formatting
     projects.add_project(Project(id=0, name="no project"))
@@ -753,30 +773,79 @@ def get_week_start_dates(start_date: date, end_date: date) -> List[date]:
     return result
 
 
+def _parse_project_split(
+    text: str, projects: Dict[int, str], minutes: int
+) -> Dict[int, int]:
+    if minutes <= 0:
+        raise ValueError("There is no worked time to split")
+
+    percentages = text.endswith("%")
+    pattern = r"(\d+)=(\d+)%" if percentages else r"(\d+)=(\d+):([0-5]\d)"
+    split: Dict[int, int] = {}
+    for part in text.split():
+        match = re.fullmatch(pattern, part)
+        if not match:
+            raise ValueError("Use either ID=percent% or ID=H:MM for every project")
+        project_id = int(match[1])
+        if project_id not in projects or project_id in split:
+            raise ValueError("Choose distinct projects from the list")
+        amount = int(match[2])
+        if not percentages:
+            amount = amount * 60 + int(match[3])
+        if amount <= 0:
+            raise ValueError("Each share must be positive")
+        split[project_id] = amount
+
+    if len(split) < 2:
+        raise ValueError("Choose at least two projects")
+    if sum(split.values()) != (100 if percentages else minutes):
+        expected = "100%" if percentages else fmt_mins(minutes)
+        raise ValueError(f"Shares must add up to {expected}")
+    return split
+
+
 def prompt_for_project(default_project_id: Optional[int] = None) -> Optional[int]:
-    projects = load_projects()
+    project_id, _ = _prompt_for_allocation(default_project_id)
+    return project_id
+
+
+def _prompt_for_allocation(
+    default_project_id: Optional[int], minutes: Optional[int] = None
+) -> Tuple[Optional[int], Dict[int, int]]:
+    projects = {p.id: p.name for p in load_projects() if not p.deleted}
+    if not projects:
+        return None, {}
+
     print("Select project:")
     print("0: No project")
-    for p in projects:
-        if p.deleted:
-            continue
-        print(f"{p.id}: {p.name}")
-    if default_project_id is not None:
-        default_project_name = next(
-            p.name for p in projects if p.id == default_project_id
+    for project_id, name in projects.items():
+        print(f"{project_id}: {name}")
+    if default_project_id is not None and default_project_id in projects:
+        print(f"Press enter to keep {projects[default_project_id]}")
+    if minutes is not None and minutes > 0 and len(projects) >= 2:
+        first, second = list(projects)[:2]
+        print(
+            f"Split {fmt_mins(minutes)} using {first}=60% {second}=40% "
+            f"or {first}=H:MM {second}=H:MM"
         )
-        print(f"Press enter to keep {default_project_name}")
 
     while True:
+        user_input = input("> ").strip()
+        if not user_input and default_project_id in projects:
+            return default_project_id, {}
+        if minutes is not None and "=" in user_input:
+            try:
+                return None, _parse_project_split(user_input, projects, minutes)
+            except ValueError as error:
+                print(f"Invalid split: {error}")
+                continue
         try:
-            user_input = input("> ")
-            if user_input == "" and default_project_id is not None:
-                return default_project_id
             project_id = int(user_input)
-            if project_id == 0 or project_id in (p.id for p in projects):
-                return project_id if project_id != 0 else None
+            if project_id == 0 or project_id in projects:
+                return project_id or None, {}
         except ValueError:
-            print("Invalid project id")
+            pass
+        print("Invalid project id")
 
 
 def calc_total_flex() -> int:
@@ -849,7 +918,11 @@ def _print_work_blocks(blocks: List[WorkBlock]) -> None:
             print(f"  {block_start}-{block_stop} => {fmt_mins(block.worked_time)}")
         if block.comment:
             print(f"    {block.comment}")
-        if block.project_id is not None:
+        if block.project_split:
+            for project_id, minutes in block.project_minutes.items():
+                project = projects.get_project_by_id(project_id)
+                print(f"    Project: {project.name} ({fmt_mins(minutes)})")
+        elif block.project_id is not None:
             project = projects.get_project_by_id(block.project_id)
             print(f"    Project: {project.name}")
 
